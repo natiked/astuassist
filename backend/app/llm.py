@@ -1,6 +1,7 @@
 
 import logging
 import os
+import time
 
 import httpx
 from dotenv import load_dotenv
@@ -23,6 +24,61 @@ class OpenRouterTimeoutError(OpenRouterError):
     """Raised when OpenRouter takes too long to respond."""
 
 
+def extract_answer(result):
+    """Safely extract generated text from an OpenRouter response."""
+
+    if not isinstance(result, dict):
+        return None
+
+    choices = result.get("choices")
+
+    if not isinstance(choices, list) or not choices:
+        logger.warning(
+            "OpenRouter returned no choices. Response ID: %s",
+            result.get("id")
+        )
+        return None
+
+    choice = choices[0]
+
+    if not isinstance(choice, dict):
+        return None
+
+    message = choice.get("message")
+
+    if not isinstance(message, dict):
+        return None
+
+    content = message.get("content")
+
+    # Standard response: content is a string
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+
+    # Some providers return content as a list of text blocks
+    if isinstance(content, list):
+        text_parts = []
+
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                text_parts.append(part["text"])
+
+        answer = "\n".join(text_parts).strip()
+
+        if answer:
+            return answer
+
+    logger.warning(
+        "OpenRouter returned empty content. "
+        "Finish reason: %s | Message keys: %s | Response ID: %s",
+        choice.get("finish_reason"),
+        list(message.keys()),
+        result.get("id")
+    )
+
+    return None
+
+
 def generate_response(messages):
 
     if not OPENROUTER_API_KEY:
@@ -42,53 +98,85 @@ def generate_response(messages):
         "temperature": 0.2,
     }
 
-    try:
-        response = httpx.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json=payload,
-            timeout=60.0,
-        )
+    # Try at most twice if OpenRouter returns an empty answer
+    max_attempts = 2
 
-        response.raise_for_status()
+    for attempt in range(1, max_attempts + 1):
 
-        result = response.json()
-        answer = result["choices"][0]["message"]["content"]
+        start_time = time.perf_counter()
 
-        if not isinstance(answer, str) or not answer.strip():
-            raise OpenRouterError("OpenRouter returned an empty response.")
+        try:
+            response = httpx.post(
+                OPENROUTER_URL,
+                headers=headers,
+                json=payload,
+                timeout=60.0,
+            )
 
-        return answer
+            elapsed = time.perf_counter() - start_time
 
-    except httpx.TimeoutException as error:
-        logger.error("OpenRouter request timed out.")
-        raise OpenRouterTimeoutError(
-            "The language model request timed out."
-        ) from error
+            logger.info(
+                "OpenRouter request completed in %.2f seconds "
+                "(attempt %s/%s).",
+                elapsed,
+                attempt,
+                max_attempts
+            )
 
-    except httpx.HTTPStatusError as error:
-        logger.error(
-            "OpenRouter returned HTTP status %s.",
-            error.response.status_code,
-        )
-        raise OpenRouterError(
-            "OpenRouter returned an unsuccessful response."
-        ) from error
+            response.raise_for_status()
 
-    except httpx.RequestError as error:
-        logger.error(
-            "Could not connect to OpenRouter: %s",
-            type(error).__name__,
-        )
-        raise OpenRouterError(
-            "Could not connect to OpenRouter."
-        ) from error
+            result = response.json()
 
-    except (KeyError, IndexError, TypeError, ValueError) as error:
-        logger.error(
-            "Unexpected OpenRouter response format: %s",
-            type(error).__name__,
-        )
-        raise OpenRouterError(
-            "OpenRouter returned an invalid response."
-        ) from error
+            answer = extract_answer(result)
+
+            if answer:
+                return answer
+
+            if attempt < max_attempts:
+                logger.warning(
+                    "Empty OpenRouter response. Retrying..."
+                )
+                time.sleep(1)
+                continue
+
+            raise OpenRouterError(
+                "OpenRouter returned an empty response after retrying."
+            )
+
+        except httpx.TimeoutException as error:
+            logger.error(
+                "OpenRouter request timed out after %.2f seconds.",
+                time.perf_counter() - start_time,
+            )
+            raise OpenRouterTimeoutError(
+                "The language model request timed out."
+            ) from error
+
+        except httpx.HTTPStatusError as error:
+            logger.error(
+                "OpenRouter returned HTTP status %s. Response: %s",
+                error.response.status_code,
+                error.response.text[:1000]
+            )
+            raise OpenRouterError(
+                "OpenRouter returned an unsuccessful response."
+            ) from error
+
+        except httpx.RequestError as error:
+            logger.error(
+                "Could not connect to OpenRouter: %s",
+                type(error).__name__,
+            )
+            raise OpenRouterError(
+                "Could not connect to OpenRouter."
+            ) from error
+
+        except (ValueError, TypeError) as error:
+            logger.exception(
+                "Could not parse OpenRouter response."
+            )
+            raise OpenRouterError(
+                "OpenRouter returned an invalid response."
+            ) from error
+
+    raise OpenRouterError("OpenRouter could not generate a response.")

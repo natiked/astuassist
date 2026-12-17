@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+psycopg[binary]
+llama-index-core
+llama-index-embeddings-fastembed
+fastembed
+pypdf
+httpx
+python-multipart
+PyMuPDF

@@ -76,3 +76,39 @@ SELECT DISTINCT ON (document_id)
 FROM document_chunks
 ORDER BY document_id, chunk_index DESC
 ON CONFLICT (document_id) DO NOTHING;
+
+
+
+-- Store chunks belonging exclusively to Study Companion documents.
+CREATE TABLE IF NOT EXISTS study_document_chunks (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+
+    document_id UUID NOT NULL
+        REFERENCES study_documents(id) ON DELETE CASCADE,
+
+    session_id UUID NOT NULL
+        REFERENCES study_sessions(id) ON DELETE CASCADE,
+
+    chunk_index INTEGER NOT NULL,
+    file_name TEXT NOT NULL,
+    page_number INTEGER,
+    content TEXT NOT NULL,
+    embedding VECTOR(384) NOT NULL,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    UNIQUE (document_id, chunk_index)
+);
+
+-- Efficiently filter chunks by study session.
+CREATE INDEX IF NOT EXISTS study_chunks_session_idx
+ON study_document_chunks(session_id);
+
+-- Efficient vector similarity searches.
+CREATE INDEX IF NOT EXISTS study_chunks_embedding_idx
+ON study_document_chunks
+USING hnsw (embedding vector_cosine_ops);
+
+-- Efficient document-specific lookups.
+CREATE INDEX IF NOT EXISTS study_chunks_document_idx
+ON study_document_chunks(document_id);
